@@ -43,7 +43,7 @@ def prep(d):
     d["wd"] = loc.weekday
     return d
 
-def run(d, start, end=None, cap=100000., v2=True, long_only=False, swapL=0., swapS=0., comm=.07, slip=.05, risk=.25):
+def run(d, start, end=None, cap=100000., v2=True, long_only=False, swapL=0., swapS=0., comm=.07, slip=.05, risk=.25, half=.5, swap_pct=0.):
     i0 = max(d.index.searchsorted(pd.Timestamp(start, tz="UTC")), 500)
     i1 = len(d) if end is None else d.index.searchsorted(pd.Timestamp(end, tz="UTC"))
     O, H, L, C = (d[k].values for k in ("open", "high", "low", "close"))
@@ -52,7 +52,7 @@ def run(d, start, end=None, cap=100000., v2=True, long_only=False, swapL=0., swa
     cash = cap; peak = cap; pos = 0.; ent = stop = 0.; pend = None; trades = []; eqs = []; skipped = lev = 0; sw = tsw = 0.; et = 0
     for i in range(i0, i1):
         if pos and day[i] != day[i - 1]:                       # rollover; Rabu dihitung 3 malam
-            f = abs(pos) * (swapL if pos > 0 else swapS) * (3 if wd[i - 1] == 2 else 1)
+            f = abs(pos) * ((swapL + swap_pct / 36000 * C[i - 1]) if pos > 0 else swapS) * (3 if wd[i - 1] == 2 else 1)
             cash -= f; sw += f; tsw += f
         def close(px):
             nonlocal cash, pos, tsw
@@ -84,7 +84,7 @@ def run(d, start, end=None, cap=100000., v2=True, long_only=False, swapL=0., swa
             if s:
                 raw = up[i] - sll[i] if s > 0 else slh[i] - lo[i]
                 dist = max(.5 * atr[i], min(4 * atr[i], raw))
-                q = eq * risk * (.5 if ref <= peak * .98 else 1) / 100 / dist
+                q = eq * risk * (half if ref <= peak * .98 else 1) / 100 / dist
                 if v2: q = np.floor(q + 1e-7)
                 if q > 0: lv = up[i] if s > 0 else lo[i]; pend = (s, lv, q, lv - s * dist)
                 else: skipped += 1
@@ -94,7 +94,7 @@ def run(d, start, end=None, cap=100000., v2=True, long_only=False, swapL=0., swa
     return dict(net=(e.iloc[-1] / cap - 1) * 100 if len(e) else 0, pf=pf(T.pnl), n=len(T), win=(T.pnl > 0).mean() * 100,
                 dd=((e / np.maximum(e.cummax(), cap)) - 1).min() * 100, sh=dy.mean() / dy.std() * 252 ** .5,
                 nL=(T.side > 0).sum(), pfL=pf(T.pnl[T.side > 0]), pfS=pf(T.pnl[T.side < 0]), swap=sw / cap * 100, lev=lev, skip=skipped,
-                hold=(T.i1 - T.i0).mean())
+                hold=(T.i1 - T.i0).mean(), eq=e, T=T)
 
 def show(name, r):
     print(f"{name:34s} net {r['net']:7.2f}% PF {r['pf']:5.2f} n {r['n']:4d} win {r['win']:4.1f}% DD {r['dd']:6.2f}% Sh {r['sh']:5.2f} | long {r['nL']:3d} PF {r['pfL']:4.2f} short PF {r['pfS']:4.2f} | swap {r['swap']:5.2f}% lev {r['lev']:4.1f} skip {r['skip']} hold {r['hold']:.0f} bar")
