@@ -1,0 +1,151 @@
+//@version=6
+// Donchian A+ / H4 DC55 v2 + estimasi swap  -  XAUUSD trend breakout
+// Aturan entry, SL dan trailing sama dengan versi asli.
+// Swap: $0,56/oz/malam (long) adalah ESTIMASI, bukan tarif resmi The5ers. Cek di MT5: XAUUSD > Specification.
+// Swap hanya tampil di tabel; Pine tidak bisa mengurangkannya dari laporan strategi.
+strategy("Donchian A+ H1 v2", shorttitle="Donchian A+ v2", overlay=true,
+     initial_capital=100000, pyramiding=0,
+     calc_on_order_fills=false, calc_on_every_tick=false, process_orders_on_close=false,
+     commission_type=strategy.commission.cash_per_contract, commission_value=0.07,
+     slippage=5, margin_long=0, margin_short=0)
+
+// ---------------- Inputs ----------------
+preset   = input.string("A+ (H1)", "Preset", options=["A+ (H1)", "H4 DC55 (H4)", "Custom"], tooltip="A+ untuk chart H1, H4 DC55 untuk chart H4. Custom memakai pengaturan di grup Custom dan berjalan di timeframe apa pun.")
+riskPct  = input.float(0.25, "Risiko per trade (% equity)", minval=0.01, step=0.05, group="Risiko")
+halfRule = input.bool(true, "Potong risiko 1/2 saat turun dari puncak", group="Risiko")
+halfDD   = input.float(2.0, "Batas turun dari puncak (%)", minval=0.1, step=0.5, group="Risiko")
+closedPk = input.bool(true, "Puncak dari profit tertutup saja", group="Risiko", tooltip="Aktif: profit mengambang diabaikan. Mati: sama seperti versi asli.")
+longOnly = input.bool(false, "Long saja", group="Risiko")
+minQty   = input.float(1.0, "Ukuran minimum (unit)", minval=0.0, step=1.0, group="Broker", tooltip="Untuk XAUUSD umumnya 0,01 lot = 1 oz. Cek spesifikasi broker.")
+qtyStep  = input.float(1.0, "Kelipatan ukuran (unit)", minval=0.0001, step=1.0, group="Broker")
+swapL    = input.float(0.56, "Biaya swap long per oz per malam", step=0.05, group="Broker", tooltip="Estimasi. 1 lot = 100 oz, jadi 0,56 = $56 per lot per malam. Positif = biaya, negatif = pendapatan. Rabu dihitung 3 malam.")
+swapS    = input.float(0.0, "Biaya swap short per oz per malam", step=0.05, group="Broker")
+gapAtr   = input.float(0.0, "Batas gap entry (x ATR, 0 = mati)", minval=0.0, step=0.1, group="Broker", tooltip="Jika > 0, entry memakai stop-limit dan bisa tidak terisi saat harga melompat terlalu jauh.")
+tz       = input.string("Europe/Athens", "Zona waktu server broker", group="Jam")
+sessFrom = input.int(8,  "Order aktif dari jam", minval=0, maxval=23, group="Jam")
+sessTo   = input.int(21, "Order aktif sampai jam (termasuk)", minval=0, maxval=23, group="Jam")
+
+cChan    = input.int(30, "Panjang Donchian entry", minval=2, group="Custom")
+cSL      = input.int(5,  "SL: low/high N candle", minval=1, group="Custom")
+cTrail   = input.int(20, "Trailing: low/high N candle", minval=2, group="Custom")
+cEma200  = input.bool(true, "Filter close vs EMA200", group="Custom")
+cEma50   = input.bool(true, "Filter EMA50 vs EMA200", group="Custom")
+cD1      = input.bool(true, "Filter tren harian (close kemarin vs EMA20 D1)", group="Custom")
+cSess    = input.bool(true, "Filter jam", group="Custom")
+
+showChan = input.bool(true, "Tampilkan channel & stop", group="Tampilan")
+showTab  = input.bool(true, "Tampilkan tabel status", group="Tampilan")
+
+// ---------------- Preset resolution ----------------
+isA  = preset == "A+ (H1)"
+isH4 = preset == "H4 DC55 (H4)"
+chanLen  = isA ? 30 : isH4 ? 55 : cChan
+slLen    = isA ? 5  : isH4 ? 3  : cSL
+trailLen = isA ? 20 : isH4 ? 20 : cTrail
+fEma200  = isA ? true  : isH4 ? false : cEma200
+fEma50   = isA ? true  : isH4 ? false : cEma50
+fD1      = isA ? true  : isH4 ? true  : cD1
+fSess    = isA ? true  : isH4 ? false : cSess
+
+tfSec = timeframe.in_seconds()
+tfOK  = isA ? tfSec == 3600 : isH4 ? tfSec == 14400 : true
+
+// ---------------- Calculations (semua diketahui saat bar ini close) ----------------
+upLvl  = ta.highest(high, chanLen)
+loLvl  = ta.lowest(low, chanLen)
+slLow  = ta.lowest(low, slLen)
+slHigh = ta.highest(high, slLen)
+trL    = ta.lowest(low, trailLen)
+trS    = ta.highest(high, trailLen)
+atr    = ta.atr(14)
+ema200 = ta.ema(close, 200)
+ema50  = ta.ema(close, 50)
+
+// Offset [1] + lookahead_on = nilai harian kemarin yang sudah final (tidak repaint)
+[d1Close, d1Ema] = request.security(syminfo.tickerid, "D", [close[1], ta.ema(close, 20)[1]], lookahead=barmerge.lookahead_on)
+d1Bull = d1Close > d1Ema
+d1Bear = d1Close <= d1Ema
+
+nextHour = hour(time_close, tz)
+sessOK   = not fSess or (nextHour >= sessFrom and nextHour <= sessTo)
+
+longOK  = tfOK and (not fEma200 or close > ema200) and (not fEma50 or ema50 > ema200) and (not fD1 or d1Bull) and sessOK
+shortOK = tfOK and (not fEma200 or close < ema200) and (not fEma50 or ema50 < ema200) and (not fD1 or d1Bear) and sessOK and not longOnly
+
+distL = math.max(0.5 * atr, math.min(4 * atr, upLvl - slLow))
+distS = math.max(0.5 * atr, math.min(4 * atr, slHigh - loLvl))
+
+// ---------------- Risk ----------------
+ddEquity = closedPk ? strategy.initial_capital + strategy.netprofit : strategy.equity
+var float eqPeak = strategy.initial_capital
+eqPeak := math.max(eqPeak, ddEquity)
+halved  = halfRule and ddEquity <= eqPeak * (1 - halfDD / 100)
+curRisk = riskPct * (halved ? 0.5 : 1.0)
+
+qtyFor(float dist) =>
+    float raw = dist > 0 ? strategy.equity * curRisk / 100.0 / (dist * syminfo.pointvalue) : 0.0
+    float stepped = math.floor(raw / qtyStep + 0.0000001) * qtyStep
+    stepped >= minQty and stepped > 0 ? stepped : 0.0
+
+qtyL = qtyFor(distL)
+qtyS = qtyFor(distS)
+
+// ---------------- Orders ----------------
+var float lStop = na
+var float sStop = na
+ready = bar_index > math.max(chanLen, 200) and not na(atr)
+float limL = gapAtr > 0 ? upLvl + gapAtr * atr : na
+float limS = gapAtr > 0 ? loLvl - gapAtr * atr : na
+
+if strategy.position_size == 0
+    if ready and longOK and qtyL > 0
+        strategy.entry("L", strategy.long, qty=qtyL, stop=upLvl, limit=limL)
+        lStop := upLvl - distL
+    else
+        strategy.cancel("L")
+    if ready and shortOK and qtyS > 0
+        strategy.entry("S", strategy.short, qty=qtyS, stop=loLvl, limit=limS)
+        sStop := loLvl + distS
+    else
+        strategy.cancel("S")
+else
+    strategy.cancel("L")
+    strategy.cancel("S")
+    if strategy.position_size > 0
+        lStop := math.max(lStop, trL)
+    if strategy.position_size < 0
+        sStop := math.min(sStop, trS)
+
+strategy.exit("L SL/Trail", from_entry="L", stop=lStop)
+strategy.exit("S SL/Trail", from_entry="S", stop=sStop)
+
+// ---------------- Estimasi swap: 1 malam per pergantian hari server, Rabu 3 malam ----------------
+srvDay  = dayofmonth(time, tz)
+srvWd   = dayofweek(time, tz)
+newDay  = bar_index > 0 and srvDay != srvDay[1]
+nights  = newDay ? (srvWd[1] == dayofweek.wednesday ? 3 : 1) : 0
+heldPos = nz(strategy.position_size[1])
+var float swapSum = 0.0
+if nights > 0 and heldPos != 0
+    swapSum += nights * math.abs(heldPos) * syminfo.pointvalue * (heldPos > 0 ? swapL : swapS)
+
+// ---------------- Visuals ----------------
+plot(showChan ? upLvl : na, "Donchian atas", color=color.new(color.teal, 30))
+plot(showChan ? loLvl : na, "Donchian bawah", color=color.new(color.red, 30))
+plot(showChan and fEma200 ? ema200 : na, "EMA200", color=color.new(color.purple, 20))
+plot(showChan and strategy.position_size > 0 ? lStop : na, "Stop long", color=color.orange, style=plot.style_linebr, linewidth=2)
+plot(showChan and strategy.position_size < 0 ? sStop : na, "Stop short", color=color.orange, style=plot.style_linebr, linewidth=2)
+bgcolor(showChan and longOK and strategy.position_size == 0 ? color.new(color.teal, 94) : showChan and shortOK and strategy.position_size == 0 ? color.new(color.red, 94) : na)
+
+var table tab = table.new(position.top_right, 2, 5, bgcolor=color.new(color.black, 20), border_width=1)
+if showTab and barstate.islast
+    table.cell(tab, 0, 0, "Timeframe", text_color=color.white)
+    table.cell(tab, 1, 0, tfOK ? "OK" : "SALAH: entry diblokir", text_color=tfOK ? color.lime : color.red)
+    table.cell(tab, 0, 1, "Risiko aktif", text_color=color.white)
+    table.cell(tab, 1, 1, str.tostring(curRisk, "#.###") + "%", text_color=halved ? color.orange : color.white)
+    table.cell(tab, 0, 2, "Profit tertutup", text_color=color.white)
+    table.cell(tab, 1, 2, str.tostring(strategy.netprofit, "#.##"), text_color=color.white)
+    table.cell(tab, 0, 3, "Estimasi swap", text_color=color.white)
+    table.cell(tab, 1, 3, str.tostring(swapSum, "#.##"), text_color=color.white)
+    table.cell(tab, 0, 4, "Profit setelah swap", text_color=color.white)
+    table.cell(tab, 1, 4, str.tostring(strategy.netprofit - swapSum, "#.##"), text_color=color.white)
